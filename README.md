@@ -1,0 +1,1 @@
+Данные подтягиваются через application.properties

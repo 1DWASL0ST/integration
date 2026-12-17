@@ -1,0 +1,357 @@
+- route:
+    id: sync-cms
+    from:
+      uri: timer:syncCms
+      parameters:
+        period: "{{sync.period}}"
+      steps:
+        - log:
+            message: "=== sync-cms STARTED ==="
+
+        - to:
+            uri: "sql:TRUNCATE TABLE sync_ids?dataSource=#dataSource"
+
+        - setProperty:
+            name: page
+            expression:
+              simple:
+                expression: "0"
+                resultType: java.lang.Integer
+
+        - setProperty:
+            name: hasMore
+            expression:
+              constant: true
+
+        - setProperty:
+            name: scanCompleted
+            expression:
+              constant: false
+
+        - to:
+            uri: direct:fetchPages
+
+        - choice:
+            when:
+              - simple: "${exchangeProperty.scanCompleted} == true"
+                steps:
+                  - to:
+                      uri: direct:markDeleted
+
+                  - log:
+                      message: "=== sync-cms COMPLETED ==="
+            otherwise:
+              steps:
+                - log:
+                    loggingLevel: ERROR
+                    message: "sync-cms: incomplete scan; deleted records were NOT marked"
+
+- route:
+    id: fetch-pages
+    from:
+      uri: direct:fetchPages
+      steps:
+        - loop:
+            doWhile: true
+            copy: false
+            expression:
+              simple: "${exchangeProperty.hasMore} == true"
+            steps:
+              - log:
+                  message: "fetch-pages: requesting page=${exchangeProperty.page}"
+
+              - removeHeaders:
+                  pattern: "CamelHttp*"
+
+              - setBody:
+                  expression:
+                    constant: ""
+
+              - setHeader:
+                  name: CamelHttpMethod
+                  expression:
+                    constant: GET
+
+              - setHeader:
+                  name: Authorization
+                  expression:
+                    simple: "{{cms.auth.header}}"
+
+              - setHeader:
+                  name: Accept
+                  expression:
+                    constant: application/json
+
+              - toD:
+                  uri: "http://{{api.base.url}}/cms/spares?page=${exchangeProperty.page}&size=10&bridgeEndpoint=true&throwExceptionOnFailure=false"
+
+              - log:
+                  message: "fetch-pages: page=${exchangeProperty.page}, HTTP=${header.CamelHttpResponseCode}"
+
+              - choice:
+                  when:
+                    - simple: "${header.CamelHttpResponseCode} != 200"
+                      steps:
+                        - log:
+                            loggingLevel: ERROR
+                            message: "fetch-pages: HTTP error on page=${exchangeProperty.page}, status=${header.CamelHttpResponseCode}, body=${body}"
+
+                        - throwException:
+                            exceptionType: java.lang.IllegalStateException
+                            message: "CMS request failed; synchronization aborted without marking deleted records"
+
+                  otherwise:
+                    steps:
+                      - unmarshal:
+                          json: {}
+
+                      - setProperty:
+                          name: pageSize
+                          expression:
+                            simple:
+                              expression: "${body.size()}"
+                              resultType: java.lang.Integer
+
+                      - log:
+                          message: "fetch-pages: page=${exchangeProperty.page}, items=${exchangeProperty.pageSize}"
+
+                      - choice:
+                          when:
+                            - simple: "${exchangeProperty.pageSize} == 0"
+                              steps:
+                                - setProperty:
+                                    name: hasMore
+                                    expression:
+                                      constant: false
+
+                                - setProperty:
+                                    name: scanCompleted
+                                    expression:
+                                      constant: true
+
+                                - log:
+                                    message: "fetch-pages: empty page received; full scan completed"
+
+                          otherwise:
+                            steps:
+                              - split:
+                                  expression:
+                                    simple: "${body}"
+                                  shareUnitOfWork: true
+                                  stopOnException: true
+                                  steps:
+                                    - to:
+                                        uri: direct:upsertSpare
+
+                              - log:
+                                  message: "fetch-pages: processed page=${exchangeProperty.page}, items=${exchangeProperty.pageSize}"
+
+                              - setProperty:
+                                  name: page
+                                  expression:
+                                    simple:
+                                      expression: "${exchangeProperty.page}++"
+                                      resultType: java.lang.Integer
+
+                              - choice:
+                                  when:
+                                    - simple: "${exchangeProperty.page} >= 1000"
+                                      steps:
+                                        - throwException:
+                                            exceptionType: java.lang.IllegalStateException
+                                            message: "CMS pagination safety limit reached; synchronization aborted without marking deleted records"
+
+- route:
+    id: upsert-spare
+    from:
+      uri: direct:upsertSpare
+      steps:
+        - setHeader:
+            name: spareCode
+            expression:
+              jsonpath:
+                expression: "$.spareCode"
+
+        - setHeader:
+            name: spareName
+            expression:
+              jsonpath:
+                expression: "$.spareName"
+
+        - setHeader:
+            name: spareDescription
+            expression:
+              jsonpath:
+                expression: "$.spareDescription"
+
+        - setHeader:
+            name: spareType
+            expression:
+              jsonpath:
+                expression: "$.spareType"
+
+        - setHeader:
+            name: spareStatus
+            expression:
+              jsonpath:
+                expression: "$.spareStatus"
+
+        - setHeader:
+            name: price
+            expression:
+              jsonpath:
+                expression: "$.price"
+
+        - setHeader:
+            name: quantity
+            expression:
+              jsonpath:
+                expression: "$.quantity"
+
+        - setHeader:
+            name: updatedAt
+            expression:
+              jsonpath:
+                expression: "$.updatedAt"
+
+        - to:
+            uri: >-
+              sql:INSERT INTO spares_history
+              (spare_code, spare_name, spare_description,
+              spare_type, spare_status, price, quantity,
+              updated_at, updated_at_raw, is_deleted, last_seen_at)
+              VALUES
+              (:#spareCode, :#spareName, :#spareDescription,
+              :#spareType, :#spareStatus,
+              CAST(:#price AS NUMERIC(12,2)),
+              CAST(:#quantity AS INTEGER),
+              CAST(SUBSTRING(:#updatedAt, 1, 26) AS TIMESTAMP),
+              :#updatedAt,
+              FALSE, NOW())
+              ON CONFLICT (spare_code)
+              DO UPDATE SET
+              spare_name=EXCLUDED.spare_name,
+              spare_description=EXCLUDED.spare_description,
+              spare_type=EXCLUDED.spare_type,
+              spare_status=EXCLUDED.spare_status,
+              price=EXCLUDED.price,
+              quantity=EXCLUDED.quantity,
+              updated_at=EXCLUDED.updated_at,
+              updated_at_raw=EXCLUDED.updated_at_raw,
+              is_deleted=FALSE,
+              last_seen_at=NOW()
+              ?dataSource=#dataSource
+        - to:
+            uri: >-
+              sql:INSERT INTO sync_ids (spare_code)
+              VALUES (:#spareCode)
+              ON CONFLICT DO NOTHING
+              ?dataSource=#dataSource
+
+- route:
+    id: mark-deleted
+    from:
+      uri: direct:markDeleted
+      steps:
+        - log:
+            message: "mark-deleted: full scan completed; marking missing records"
+
+        - to:
+            uri: >-
+              sql:UPDATE spares_history AS s
+              SET is_deleted=TRUE
+              WHERE s.is_deleted=FALSE
+              AND NOT EXISTS
+              (
+              SELECT 1
+              FROM sync_ids AS i
+              WHERE i.spare_code=s.spare_code
+              )
+              ?dataSource=#dataSource
+
+        - log:
+            message: "mark-deleted: updated=${header.CamelSqlUpdateCount}"
+
+        - to:
+            uri: "sql:TRUNCATE TABLE sync_ids?dataSource=#dataSource"
+
+- route:
+    id: report-csv
+    from:
+      uri: timer:reportCsv
+      parameters:
+        period: "{{report.period}}"
+      steps:
+        - log:
+            message: "=== report-csv STARTED ==="
+
+        - to:
+            uri: >-
+              sql:SELECT
+              spare_code::text AS spare_code,
+              spare_name::text AS spare_name,
+              spare_description::text AS spare_description,
+              spare_type::text AS spare_type,
+              spare_status::text AS spare_status,
+              price::text AS price,
+              quantity::text AS quantity,
+              COALESCE(
+              updated_at_raw,
+              to_char(updated_at, 'YYYY-MM-DD"T"HH24:MI:SS.US')
+              ) AS updated_at
+              FROM spares_history
+              ORDER BY spare_code
+              ?dataSource=#dataSource
+        - to:
+            uri: "bean:csvBuilder?method=build"
+
+        - convertBodyTo:
+            type: java.lang.String
+
+        - setProperty:
+            name: csvBody
+            expression:
+              simple: "${body}"
+
+        - to:
+            uri: "file:target/csv?fileName=debug.csv&fileExist=Override&charset=UTF-8"
+
+        - removeHeaders:
+            pattern: "CamelHttp*"
+
+        - setBody:
+            expression:
+              simple: "${exchangeProperty.csvBody}"
+
+        - setHeader:
+            name: CamelHttpMethod
+            expression:
+              constant: POST
+
+        - setHeader:
+            name: Content-Type
+            expression:
+              constant: "text/csv; charset=UTF-8"
+
+        - setHeader:
+            name: Authorization
+            expression:
+              simple: "Bearer {{report.token}}"
+
+        - to:
+            uri: "http://{{api.base.url}}/report/csv?bridgeEndpoint=true&throwExceptionOnFailure=false"
+
+        - log:
+            message: "Report API response: HTTP=${header.CamelHttpResponseCode}, body=${body}"
+
+        - choice:
+            when:
+              - simple: "${header.CamelHttpResponseCode} >= 200 && ${header.CamelHttpResponseCode} < 300"
+                steps:
+                  - log:
+                      message: "=== report-csv COMPLETED ==="
+            otherwise:
+              steps:
+                - throwException:
+                    exceptionType: java.lang.IllegalStateException
+                    message: "CSV report upload failed"
